@@ -1,0 +1,485 @@
+import logging
+import sqlite3
+import asyncio
+from aiogram.filters import CommandStart
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+API_TOKEN = ""
+ADMIN_IDS = [5096490938, 765344321]
+
+logging.basicConfig(level=logging.INFO)
+
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher()
+
+# =======================
+# 📦 БАЗА
+# =======================
+conn = sqlite3.connect("bike_service.db")
+cursor = conn.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service TEXT,
+    date TEXT,
+    time TEXT,
+    phone TEXT,
+    status TEXT DEFAULT '🟡 В процессе'
+)
+""")
+
+cursor.execute("PRAGMA table_info(orders)")
+columns = [col[1] for col in cursor.fetchall()]
+if "user_id" not in columns:
+    cursor.execute("ALTER TABLE orders ADD COLUMN user_id INTEGER")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS slots (
+    date TEXT,
+    time TEXT
+)
+""")
+
+conn.commit()
+
+user_data = {}
+
+# =======================
+# 🔙 ЛОГИКА НАЗАД
+# =======================
+def set_step(user_id, step):
+    user_data.setdefault(user_id, {})
+    user_data[user_id].setdefault("history", [])
+
+    current = user_data[user_id].get("step")
+    if current:
+        user_data[user_id]["history"].append(current)
+
+    user_data[user_id]["step"] = step
+
+
+async def show_step(message, user_id, step):
+    if step == "service":
+        await message.answer("Что нужно сделать?", reply_markup=services_kb)
+
+    elif step == "date":
+        await message.answer("📅 Выбери дату:", reply_markup=date_kb)
+
+    elif step == "time":
+        await message.answer("⏰ Выбери время заново")
+
+    elif step == "phone":
+        await message.answer("📲 Отправь номер", reply_markup=contact_kb)
+
+# =======================
+# 🔘 КНОПКИ
+# =======================
+main_kb = types.ReplyKeyboardMarkup(
+    keyboard=[
+        [types.KeyboardButton(text="🔧 Записаться на ремонт"), types.KeyboardButton(text="💰 Прайс-лист")],
+        [types.KeyboardButton(text="🚴 Что сломалось?"), types.KeyboardButton(text="📍 Адрес")],
+        [types.KeyboardButton(text="📦 Статус ремонта"), types.KeyboardButton(text="🗑 Отменить заявку")]
+    ],
+    resize_keyboard=True
+)
+
+admin_main_kb = types.ReplyKeyboardMarkup(
+    keyboard=[
+        [types.KeyboardButton(text="🔧 Записаться на ремонт"), types.KeyboardButton(text="💰 Прайс-лист")],
+        [types.KeyboardButton(text="🚴 Что сломалось?"), types.KeyboardButton(text="📍 Адрес")],
+        [types.KeyboardButton(text="📦 Статус ремонта"), types.KeyboardButton(text="🗑 Отменить заявку")],
+        [types.KeyboardButton(text="📋 Все заявки")],
+        [types.KeyboardButton(text="🧹 Сброс базы")]
+    ],
+    resize_keyboard=True
+)
+
+services_kb = types.ReplyKeyboardMarkup(
+    keyboard=[
+        [types.KeyboardButton(text="🔩 Настройка скоростей"), types.KeyboardButton(text="🛑 Настройка тормозов")],
+        [types.KeyboardButton(text="🛞 Замена камеры"), types.KeyboardButton(text="🔧 Полное ТО")],
+        [types.KeyboardButton(text="❓ Другое")],
+        [types.KeyboardButton(text="⬅️ Назад")]
+    ],
+    resize_keyboard=True
+)
+
+date_kb = types.ReplyKeyboardMarkup(
+    keyboard=[
+        [types.KeyboardButton(text="Сегодня"), types.KeyboardButton(text="Завтра")],
+        [types.KeyboardButton(text="⬅️ Назад")]
+    ],
+    resize_keyboard=True
+)
+
+contact_kb = types.ReplyKeyboardMarkup(
+    keyboard=[
+        [types.KeyboardButton(text="📲 Отправить номер", request_contact=True)],
+        [types.KeyboardButton(text="⬅️ Назад")],
+
+    ],
+    resize_keyboard=True
+)
+
+confirm_reset_kb = InlineKeyboardMarkup(inline_keyboard=[
+    [
+        InlineKeyboardButton(text="✅ Да, удалить всё", callback_data="reset_db_yes"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="reset_db_no")
+    ]
+])
+# =======================
+# 🧠 ADMIN INLINE КНОПКИ
+# =======================
+def admin_kb(order_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🟡 В процессе", callback_data=f"status:{order_id}:process"),
+            InlineKeyboardButton(text="🟢 Готово", callback_data=f"status:{order_id}:done"),
+        ],
+        [
+            InlineKeyboardButton(text="📦 Выдать", callback_data=f"status:{order_id}:give"),
+            InlineKeyboardButton(text="❌ Отменить", callback_data=f"status:{order_id}:cancel"),
+        ]
+    ])
+
+# =======================
+# 🚀 START
+# =======================
+@dp.message(CommandStart())
+async def start(message: types.Message):
+    kb = admin_main_kb if message.from_user.id in ADMIN_IDS else main_kb
+
+    await message.answer("Привет! 👋\nВеломастерская 🔧\nВыбери:", reply_markup=kb)
+
+# =======================
+# 💰 ПРАЙС
+# =======================
+@dp.message(F.text == "💰 Прайс-лист")
+async def price_list(message: types.Message):
+    await message.answer(
+        "💰 Прайс-лист:\n\n"
+        "🔩 Настройка скоростей — 350 сом\n"
+        "🛑 Настройка тормозов — от 100 сом\n"
+        "🛞 Замена камеры — от 100 сом\n"
+        "🔧 Полное ТО — 800 сом\n"
+        "🔧 Восьмёрка колеса 🚲 — от 300 до 800 сом"
+    )
+
+# =======================
+# 🚴 ПРОБЛЕМА
+# =======================
+@dp.message(F.text == "🚴 Что сломалось?")
+async def what_broken(message: types.Message):
+    user_data[message.from_user.id] = {"mode": "problem"}
+    set_step(message.from_user.id, "service")
+    await message.answer("Опиши проблему 🚴‍♂️")
+
+@dp.message(F.text == "📍 Адрес")
+async def address(message: types.Message):
+    await message.answer_location(42.874621, 74.569762)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📍 Открыть в 2GIS",
+            url="https://2gis.kg/bishkek/geo/70000001103498280"
+        )]
+    ])
+
+    await message.answer(
+        "📍 Бишкек, 10:00–19:00\n\nНажми кнопку ниже, чтобы открыть на карте:",
+        reply_markup=kb
+    )
+
+# =======================
+# 🗑 ОТМЕНА (user reset)
+# =======================
+@dp.message(F.text == "🗑 Отменить заявку")
+async def cancel_local(message: types.Message):
+    user_data.pop(message.from_user.id, None)
+    await message.answer("❌ Локальные данные сброшены")
+
+
+@dp.message(F.text == "🧹 Сброс базы")
+async def reset_db(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return await message.answer("❌ Нет доступа")
+
+    await message.answer(
+        "⚠️ Ты точно хочешь удалить ВСЕ заявки?",
+        reply_markup=confirm_reset_kb
+    )
+
+# =======================
+# 🔧 ЗАПИСЬ
+# =======================
+@dp.message(F.text == "🔧 Записаться на ремонт")
+async def booking(message: types.Message):
+    set_step(message.from_user.id, "service")
+    await message.answer("Что нужно сделать?", reply_markup=services_kb)
+
+@dp.message(F.text.in_({
+    "🔩 Настройка скоростей", "🛑 Настройка тормозов",
+    "🛞 Замена камеры", "🔧 Полное ТО", "❓ Другое"
+}))
+async def choose_service(message: types.Message):
+    user_data[message.from_user.id] = {"service": message.text}
+    set_step(message.from_user.id, "date")
+    await message.answer("📅 Выбери дату:", reply_markup=date_kb)
+
+# =======================
+# 🚴 ПРОБЛЕМА → В ДАТУ
+# =======================
+@dp.message(lambda message: message.from_user.id in user_data and user_data[message.from_user.id].get("mode") == "problem")
+async def handle_problem(message: types.Message):
+    user_data[message.from_user.id] = {
+        "service": f"❓ Проблема: {message.text}"
+    }
+    set_step(message.from_user.id, "date")
+    await message.answer("📅 Выбери дату:", reply_markup=date_kb)
+
+@dp.message(F.text.in_(["Сегодня", "Завтра"]))
+async def choose_date(message: types.Message):
+    user_data[message.from_user.id]["date"] = message.text
+    set_step(message.from_user.id, "time")
+
+    all_times = []
+    for h in range(10, 19):
+        all_times.append(f"{h:02d}:00")
+        all_times.append(f"{h:02d}:30")
+    all_times.append("19:00")
+
+    cursor.execute("SELECT time FROM slots WHERE date=?", (message.text,))
+    busy_raw = [i[0] for i in cursor.fetchall()]
+
+    busy = set()
+    for t in busy_raw:
+        busy.add(t)
+        h, m = map(int, t.split(":"))
+        if m == 0:
+            busy.add(f"{h:02d}:30")
+        else:
+            busy.add(f"{h+1:02d}:00")
+
+    free_times = [t for t in all_times if t not in busy]
+
+    if message.text == "Сегодня":
+        now = datetime.now()
+        current_hour = now.hour
+        free_times = [
+            t for t in free_times
+            if int(t.split(":")[0]) > current_hour + 1
+        ]
+
+    if not free_times:
+        return await message.answer("❌ Нет свободного времени, выбери другой день")
+
+    time_kb = types.ReplyKeyboardMarkup(
+        keyboard=[[types.KeyboardButton(text=t)] for t in free_times] +
+                 [[types.KeyboardButton(text="⬅️ Назад")]],
+        resize_keyboard=True
+    )
+
+    await message.answer("⏰ Выбери время:", reply_markup=time_kb)
+
+@dp.message(F.text.regexp(r"^\d{2}:\d{2}$"))
+async def choose_time(message: types.Message):
+    user_data[message.from_user.id]["time"] = message.text
+    set_step(message.from_user.id, "phone")
+    await message.answer("📲 Отправь номер", reply_markup=contact_kb)
+
+# =======================
+# 📲 CONTACT + ЗАКАЗ
+# =======================
+@dp.message(F.contact)
+async def contact_handler(message: types.Message):
+    user = user_data.get(message.from_user.id)
+
+    if not user:
+        return await message.answer("Ошибка данных")
+
+    phone = message.contact.phone_number
+
+    cursor.execute("""
+    INSERT INTO orders (service, date, time, phone, user_id)
+    VALUES (?, ?, ?, ?, ?)
+    """, (user["service"], user["date"], user["time"], phone, message.from_user.id))
+
+    order_id = cursor.lastrowid
+
+    cursor.execute("INSERT INTO slots (date, time) VALUES (?, ?)",
+                   (user["date"], user["time"]))
+    conn.commit()
+
+    user_data.pop(message.from_user.id)
+
+    kb = admin_main_kb if message.from_user.id != ADMIN_IDS else main_kb
+    await message.answer(f"✅ Заявка #{order_id}", reply_markup=kb)
+
+    for admin_id in ADMIN_IDS:
+        await bot.send_message(
+            admin_id,
+            f"🔥 Новая заявка #{order_id}\n"
+            f"{user['service']} | {user['date']} {user['time']}\n"
+            f"{phone}",
+            reply_markup=admin_kb(order_id)
+        )
+
+# =======================
+# 📦 СТАТУС + ОТМЕНА
+# =======================
+@dp.message(F.text == "📦 Статус ремонта")
+async def status(message: types.Message):
+    await message.answer("Введи номер заявки:")
+
+@dp.message(F.text.regexp(r"^\d+$"))
+async def check_status(message: types.Message):
+    order_id = int(message.text)
+
+    cursor.execute("SELECT status FROM orders WHERE id=?", (order_id,))
+    result = cursor.fetchone()
+
+    if not result:
+        return await message.answer("❌ Не найдено")
+
+    status_text = result[0]
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="❌ Отменить заявку",
+            callback_data=f"status:{order_id}:cancel_user"
+        )]
+    ])
+
+    await message.answer(f"📦 Статус: {status_text}", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("reset_db"))
+async def confirm_reset(call: types.CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        return await call.answer("Нет доступа")
+
+    if call.data == "reset_db_no":
+        return await call.message.answer("❌ Отменено")
+
+    if call.data == "reset_db_yes":
+        cursor.execute("DELETE FROM orders")
+        cursor.execute("DELETE FROM slots")
+
+        # 🔥 СБРОС НУМЕРАЦИИ ID
+        cursor.execute("DELETE FROM sqlite_sequence WHERE name='orders'")
+
+        conn.commit()
+
+        await call.message.answer("🧹 База полностью очищена + ID сброшены")
+        await call.answer("Готово")
+# =======================
+# ⚙️ CALLBACK
+# =======================
+@dp.callback_query(F.data.startswith("status:"))
+async def status_callback(call: types.CallbackQuery):
+    _, order_id, action = call.data.split(":")
+    order_id = int(order_id)
+
+    cursor.execute("SELECT date, time, user_id FROM orders WHERE id=?", (order_id,))
+    order = cursor.fetchone()
+
+    if not order:
+        return await call.answer("Ошибка")
+
+    date, time, user_id = order
+
+    if action == "process":
+        status = "🟡 В процессе"
+
+    elif action == "done":
+        status = "🟢 Готово"
+
+    elif action == "give":
+        status = "📦 Выдано"
+
+    elif action == "cancel":
+        status = "❌ Отменено (админ)"
+        cursor.execute("DELETE FROM slots WHERE date=? AND time=?", (date, time))
+        try:
+            await bot.send_message(user_id, f"❌ Ваша заявка #{order_id} отменена администратором")
+        except:
+            pass
+
+    elif action == "cancel_user":
+        status = "❌ Отменено клиентом"
+        cursor.execute("DELETE FROM slots WHERE date=? AND time=?", (date, time))
+        await bot.send_message(ADMIN_IDS, f"❌ Клиент отменил заявку #{order_id}")
+
+    else:
+        return await call.answer("Ошибка")
+
+    cursor.execute("UPDATE orders SET status=? WHERE id=?", (status, order_id))
+    conn.commit()
+
+    await call.message.answer(f"🔄 Статус #{order_id}: {status}")
+    await call.answer("Обновлено")
+
+    await bot.send_message(ADMIN_IDS, f"📌 Обновление #{order_id}: {status}")
+
+# =======================
+# 🔙 НАЗАД
+# =======================
+@dp.message(F.text == "⬅️ Назад")
+async def back_handler(message: types.Message):
+    user_id = message.from_user.id
+    data = user_data.get(user_id)
+
+    if not data or not data.get("history"):
+        return await message.answer("❌ Назад нельзя", reply_markup=main_kb)
+
+    prev_step = data["history"].pop()
+    data["step"] = prev_step
+
+    await show_step(message, user_id, prev_step)
+
+
+@dp.message(F.text == "📋 Все заявки")
+async def show_all_orders(message: types.Message):
+    # Проверка — только админ
+    if message.from_user.id not in ADMIN_IDS:
+        return await message.answer("❌ Нет доступа")
+
+    cursor.execute("SELECT id, service, date, time, phone, status FROM orders ORDER BY id DESC")
+    orders = cursor.fetchall()
+
+    if not orders:
+        return await message.answer("📭 Заявок нет")
+
+    text = "📋 Все заявки:\n\n"
+
+    for order in orders:
+        order_id, service, date, time, phone, status = order
+
+        text += (
+            f"#{order_id}\n"
+            f"{service}\n"
+            f"📅 {date} {time}\n"
+            f"📲 {phone}\n"
+            f"{status}\n\n"
+        )
+
+        # чтобы не упереться в лимит Telegram
+        if len(text) > 3500:
+            await message.answer(text)
+            text = ""
+
+    if text:
+        await message.answer(text)
+
+# =======================
+# ▶️ RUN
+# =======================
+async def main():
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
